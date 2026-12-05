@@ -126,6 +126,7 @@ Optional tuning (defaults are sane; leave unset unless you have a reason):
 | `PROXY_FILE` | *(unset)* | Host path to a proxy list; mounted into each container when it has entries. |
 | `URNETWORK_SELF_HEAL` | *(unset)* | Set `1` to enable the pressure-adaptive pool controller. |
 | `URNETWORK_BANDWIDTH_CAP_KBPS` | `0` | Fleet-wide cap in **KB/s**, enforced as a total and split evenly across containers. `0` or `-1` = no limit. |
+| `URNETWORK_BANDWIDTH_OFF_HOURS` | `01:00-09:00` | Nightly window that runs **uncapped**, `START-END` local time. The cap applies outside it. `00:00-00:00` disables the window. |
 | `URNETWORK_MEMORY_CAP_MB` | `0` | Fleet-wide **memory** ceiling in MiB, split evenly. `0` = no limit. |
 | `URNETWORK_CPU_CAP_PCT` | `0` | Fleet-wide **CPU** ceiling as percent of host cores, split evenly. `0` = no limit. |
 | `PROXY_URL` | *(unset)* | Live proxy feed. Fetched, graded and reaped by the provider. Preferred over a static file. |
@@ -207,6 +208,58 @@ Units are **kilobytes** per second, not kilobits: `1000 KB/s = 1 MB/s = 8 Mbit/s
 | `6000` | 6000 KB/s (6 MB/s, ≈48 Mbit/s) total, split evenly across containers |
 | `0` | no limit |
 | `-1` | no limit (explicit "infinite") |
+
+### A nightly unlimited window
+
+A cap does not have to be one value all day. `URNETWORK_BANDWIDTH_OFF_HOURS`
+names a window that runs **uncapped**; the cap applies outside it:
+
+```env
+URNETWORK_BANDWIDTH_CAP_KBPS=6000        # capped the rest of the day
+URNETWORK_BANDWIDTH_OFF_HOURS=01:00-09:00  # no cap between 1am and 9am
+```
+
+| Value | Meaning |
+|---|---|
+| `01:00-09:00` | no cap between 1am and 9am (default) |
+| `1-9` | the same thing |
+| `22:00-06:00` | crosses midnight |
+| `01:30-09:30` | minutes are honoured |
+| `00:00-00:00` | no window, the cap applies around the clock |
+
+The switch is automatic. A small background scheduler re-applies the shaping
+at each edge of the window — the shaping is removed at 01:00 and returns at
+09:00 — so there is no restart and no cron entry. It needs the cap to be
+non-zero and the host to have root + `tc`; without those the window is
+configured but not enforced, and the script says so.
+
+```sh
+sh urnet-start.sh --status       # shows the window and the cap in force right now
+sudo sh urnet-start.sh --cap     # apply whatever the cap should be at this minute
+sudo sh urnet-start.sh --cap-status  # is shaping actually live on each container?
+```
+
+`--status` reports both, for example:
+
+```
+bandwidth cap 6000KB/s total, unlimited 1:00-9:00 (now: unlimited)
+```
+
+A fleet started at 3am comes up unlimited; one started at noon comes up
+capped. `--stop` ends the scheduler along with the containers.
+
+**If the cap seems not to be enforced**, `--cap-status` answers it in one
+command: what `.env` asks for, what the window says it should be right now,
+and what `tc` actually reports on each container's `eth0` and `ifb` device.
+It needs root, and it exits non-zero if any container disagrees.
+
+Two things it catches that are otherwise silent:
+
+- `URNETWORK_BANDWIDTH_CAP_KBPS=` (present but empty) used to mean "no cap"
+  with only a quiet log line. The start banner now always states the cap, and
+  an empty or missing key is called out by name.
+- tc shaping that was never applied — a container started before `tc` was
+  available, or a `--cap` that ran without root.
 
 The cap is a **total**, divided by `URNETWORK_INSTANCE_COUNT`, so raising the
 container count lowers each one and the fleet total stays put:
